@@ -45,6 +45,17 @@ async def generate(request: Request) -> Response:
         request_id, prompt=prompt, sampling_params=sampling_params
     )
 
+    if stream == "tsc":
+        # Send each token immediately. Return diagnostic metadata after the last token.
+        async def timed_stream():
+            async for step in results_generator:
+                frame = {"timestamp": time.time(), "token": step.new_token}
+                yield (json.dumps(frame) + "\n").encode()
+            meta = {"request_id": request_id, "input_tokens": step.request.original_input_len}
+            yield (json.dumps(meta) + "\n").encode()
+
+        return StreamingResponse(timed_stream(), media_type="application/x-ndjson")
+
     if stream:
         # Streaming case
         async def stream_results() -> AsyncGenerator[bytes, None]:
@@ -73,9 +84,18 @@ async def generate(request: Request) -> Response:
         text_output = prompt + ''.join([step_output[0].new_token for step_output in final_outputs])
         ret = {
             "text": text_output,
+            "request_id": request_id,
+            "input_tokens": step_output.request.original_input_len,
             "timestamps": [step_output[1] for step_output in final_outputs]
         }
         return JSONResponse(ret)
+
+
+@app.get("/experiment")
+async def experiment():
+    return {"backend": "testserve", "tsc_stream": True, "model": args.model.split("/")[-1],
+            "devices": deployments, "dtype": engine.model_config.dtype,
+            "settings": vars(args), "layers": engine.parallel_config.pipeline_distribution}
 
 
 @app.post("/summary")
@@ -112,6 +132,8 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=30320)
     parser.add_argument('--model', type=str, required=True)
     parser.add_argument("--max-batch-size", type=int, default=128)
+    parser.add_argument("--max-tokens-per-batch", type=int, default=16384)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.6)
     parser.add_argument('--deployments', type=str, required=True)
     # parser.add_argument('--pipeline-distribution', type=str, default=None)
     args = parser.parse_args()
@@ -124,7 +146,8 @@ if __name__ == "__main__":
         pipeline_parallel_size=len(deployments),
         # pipeline_distribution=[6, 6, 6, 6],
         deployments=deployments,
-        gpu_memory_utilization=0.6,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        max_tokens_per_batch=args.max_tokens_per_batch,
         max_batch_size=args.max_batch_size,
         enable_records=False,
         pre_benchmark_mode=False,

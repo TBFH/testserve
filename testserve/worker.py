@@ -12,9 +12,7 @@ from testserve.config import ModelConfig, CacheConfig, ParallelConfig, SchedConf
 from testserve.request import Request, BatchedRequests
 from testserve.utils import set_random_seed
 from testserve.models import get_model_op
-from testserve.utils import get_gpu_memory, set_random_seed, GB, MB
 from testserve.logger import init_logger
-from testserve.tokenizer import get_tokenizer
 from testserve.downloader import download_and_convert_weights
 
 
@@ -73,6 +71,13 @@ def call_swapping_op(
         v_swap,
     )
 
+def kv_budget(initial, free, estimate, utilization, block_bytes):
+    # Leave space for the native attention/FFN workspace and Ray on shared RAM.
+    # 35% (at most 4 GiB) is a reserve floor, not an additional deduction.
+    reserve = max(initial * (1 - utilization), min(initial * 0.35, 4 * 1024**3))
+    budget = min(initial - estimate, free) - reserve
+    return max(0, int(budget // block_bytes)), int(reserve)
+
 @ray.remote(num_cpus=0, num_gpus=1)
 class ParaWorker:
     """A worker class that executes (a partition of) the model on a GPU.
@@ -102,11 +107,6 @@ class ParaWorker:
         self.sched_config = sched_config
         self.tensor_parallel_id = tensor_parallel_id
         self.pipeline_parallel_id = pipeline_parallel_id
-        self.tokenizer = get_tokenizer(
-            model_config.tokenizer,
-            tokenizer_mode=model_config.tokenizer_mode,
-            trust_remote_code=model_config.trust_remote_code,
-        )
         self.device = torch.device(f"cuda:0")
         torch.cuda.set_device(self.device)
         # K/V cache on GPU
@@ -127,9 +127,8 @@ class ParaWorker:
         # Statistics
         self.execution_time = 0.0
         self.blocked_swapping_time = 0.0
-        # Intermediate results buffer for pipeline_parallel
-        self.intermed_input = None
-        self.intermed_output = None
+        self._next_memory_log = 0.0
+        self._peak_batch_tokens = 0
         # For Pipeline_parallel Records
         self.pp_records = []
         self.pptimer_url = "http://pptime-server:8080"
@@ -157,16 +156,12 @@ class ParaWorker:
 
     def resource_inspect(self):
         node_id = ray.get_runtime_context().get_node_id()
-        # GPU Overall Inspect
-        import pycuda.driver as cuda
-        cuda.init()
-        device = cuda.Device(0)
-        device_name = device.name()
-        context = device.make_context()
-        total_memory = device.total_memory() / (1024 ** 2)
-        free_memory = cuda.mem_get_info()[0] / (1024 ** 2)
+        # Sample both sides of model loading in the same CUDA context.
+        device_name = torch.cuda.get_device_name(self.device)
+        free_bytes, total_bytes = torch.cuda.mem_get_info(self.device)
+        total_memory = total_bytes / (1024 ** 2)
+        free_memory = free_bytes / (1024 ** 2)
         used_memory = total_memory - free_memory
-        context.pop()
         return {
             "GPU_Name": device_name,
             "Total_VRAM": total_memory,
@@ -242,54 +237,45 @@ class ParaWorker:
         block_size: int,
         gpu_memory_utilization: float,
         cpu_swap_space: int,
-    ) -> Tuple[int, int]:
-        # Profile the memory usage of the model and get the maximum number of
-        # GPU and CPU blocks that can be allocated with the remaining free memory.
-
-        # Profile memory usage with max_batch_size requests and the total
-        # number of tokens equal to max_tokens_per_batch.
-        total_gpu_memory = get_gpu_memory()
-        available_gpu_memory = self.init_resources['Free_VRAM'] * (1024 ** 2)
-        peak_runtime_memory = (
-            total_gpu_memory * 0.01
-            + self.model_config.get_model_size_in_bytes(
-                parallel_config=self.parallel_config
-            )
-        )
-        # print(f"Rank[{self.parallel_config.pipeline_parallel_rank}] model_size: {self.model_config.get_model_size_in_bytes(parallel_config=self.parallel_config) / GB:.3f} GB")
-        logger.info(f"runtime peak memory: {peak_runtime_memory / GB:.3f} GB")
-        logger.info(f"total GPU memory: {total_gpu_memory / GB:.3f} GB")
-        block_size_in_bytes = self._get_block_size_in_bytes(
-            block_size, self.model_config, self.parallel_config
-        )
-        logger.info(
-            f"kv cache size for one token: {block_size_in_bytes / block_size / MB:.3f} MB"
-        )
-        # num_gpu_blocks = int(
-        #     (total_gpu_memory * gpu_memory_utilization - peak_runtime_memory)
-        #     // block_size_in_bytes
-        # )
-        num_gpu_blocks = int(
-            (available_gpu_memory * gpu_memory_utilization - peak_runtime_memory)
-            // block_size_in_bytes
-        )
-        num_cpu_blocks = int(cpu_swap_space // block_size_in_bytes)
-        num_gpu_blocks = max(num_gpu_blocks, 0)
-        logger.info(f"num_gpu_blocks: {num_gpu_blocks}")
-        num_cpu_blocks = max(num_cpu_blocks, 0)
-        logger.info(f"num_cpu_blocks: {num_cpu_blocks}")
-
-        # Reset the seed to ensure that the random state is not affected by
-        # the model initialization and profiling.
+    ) -> dict:
+        # The model estimate excludes CUDA contexts, native weights and Ray buffers.
+        # Account for the observed drop as well, without subtracting weights twice.
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        initial = int(self.init_resources["Free_VRAM"] * (1024 ** 2))
+        free, _ = torch.cuda.mem_get_info(self.device)
+        estimate = self.model_config.get_model_size_in_bytes(self.parallel_config)
+        block_bytes = self._get_block_size_in_bytes(block_size, self.model_config, self.parallel_config)
+        blocks, reserve = kv_budget(initial, free, estimate, gpu_memory_utilization, block_bytes)
         set_random_seed(self.model_config.seed)
-        # return num_gpu_blocks, num_cpu_blocks
         return {
-            'node_id': ray.get_runtime_context().get_node_id(),
-            'num_gpu_blocks': num_gpu_blocks,
-            'num_cpu_blocks': 1,
-            'available_vram': available_gpu_memory,
-            'peak_vram': peak_runtime_memory
+            "node_id": ray.get_runtime_context().get_node_id(),
+            "num_gpu_blocks": blocks,
+            "num_cpu_blocks": 1,
+            "available_vram": initial,
+            "free_after_load": free,
+            "reserve": reserve,
+            "model_vram": estimate,
+            "kvcache_vram": blocks * block_bytes,
+            "num_layers": self.model_config.get_num_layers(self.parallel_config),
         }
+
+    def _log_memory(self, tokens):
+        self._peak_batch_tokens = max(tokens, self._peak_batch_tokens)
+        now = time.monotonic()
+        if now < self._next_memory_log:
+            return
+        self._next_memory_log = now + 30
+        free, _ = torch.cuda.mem_get_info(self.device)
+        with open("/proc/self/status") as status:
+            rss_kib = next(int(line.split()[1]) for line in status if line.startswith("VmRSS:"))
+        logger.info(
+            f"Worker memory pp={self.parallel_config.pipeline_parallel_rank} "
+            f"free={free / 2**20:.0f} MiB "
+            f"torch_allocated={torch.cuda.memory_allocated(self.device) / 2**20:.0f} MiB "
+            f"torch_reserved={torch.cuda.memory_reserved(self.device) / 2**20:.0f} MiB "
+            f"rss={rss_kib / 1024:.0f} MiB peak_batch_tokens={self._peak_batch_tokens}"
+        )
 
     def step(
         self,
@@ -298,11 +284,11 @@ class ParaWorker:
         first_token_indexes,
         block_table,
         intermed = None
-    ) -> Tuple[Optional[List[int]], int]:
+    ) -> Tuple[List[int], Optional[torch.Tensor]]:
         """Run one step of inference on the batch of requests."""
 
         if len(request_ids) == 0:
-            return [], torch.empty(0, dtype=self.model_config.get_torch_dtype(), device="cuda")
+            return [], None
 
         if self.enable_records:
             self.record(
@@ -323,24 +309,16 @@ class ParaWorker:
                 self.swap_event_table.pop(request_id, None)
         self.blocked_swapping_time += time.time() - start
 
-        intermed_shape = (
-            sum([len(req) for req in input_tokens_batched]),
-            self.model_config.get_hidden_size()
+        # Ray carries host tensors only. Keep the CUDA inputs local to this call.
+        tokens = sum(map(len, input_tokens_batched))
+        dtype = self.model_config.get_torch_dtype()
+        if self.parallel_config.is_first_stage() or not tokens:
+            intermed_input = torch.empty(0, dtype=dtype, device=self.device)
+        else:
+            intermed_input = intermed[1].to(self.device)
+        intermed_output = torch.empty(
+            (tokens, self.model_config.get_hidden_size()), dtype=dtype, device=self.device
         )
-        self.intermed_input = torch.empty(
-            0, dtype=self.model_config.get_torch_dtype(), device="cuda"
-        )
-        self.intermed_output = torch.empty(
-            intermed_shape, dtype=self.model_config.get_torch_dtype(), device="cuda"
-        )
-
-        if not self.parallel_config.is_first_stage() and len(input_tokens_batched) > 0:
-            _, inter_in = intermed
-            self.intermed_input = inter_in
-            # print(f"pp rank: [{self.parallel_config.pipeline_parallel_rank}] intermed_input is {self.intermed_input}")
-
-        # gpu_inspect(self.parallel_config.pipeline_parallel_rank)
-
         forward_start = time.time()
         # run forward
         generated_tokens_ids = self.model.forward(
@@ -349,8 +327,8 @@ class ParaWorker:
             self.k_cache,
             self.v_cache,
             block_table,
-            self.intermed_input,
-            self.intermed_output
+            intermed_input,
+            intermed_output
         )
         self.execution_time += time.time() - forward_start
         
@@ -365,23 +343,11 @@ class ParaWorker:
                 0
             )
 
-        # end = time.time()
-        # assert (len(request_ids) == 1), "batch_size should be 1 to record pp gantte"
-        # if len(request_ids) == 1:
-        #     step_record = {
-        #         "stage_id": self.parallel_config.pipeline_parallel_rank,
-        #         "req_id": request_ids[0],
-        #         "start_time": forward_start,
-        #         "end_time": end,
-        #         "duration": end - start,
-        #         "desc": 0
-        #     }
-        #     self.pp_records.append(step_record)
-
-        # if not self.parallel_config.is_last_stage() and len(input_tokens_batched) > 0:
-        #     print(f"pp rank: [{self.parallel_config.pipeline_parallel_rank}] intermed_output is {self.intermed_output}")
-        
-        return generated_tokens_ids, copy.deepcopy(self.intermed_output)
+        # The driver consumes only token IDs. Never serialize the last stage's scratch.
+        outgoing = None if self.parallel_config.is_last_stage() else intermed_output.cpu()
+        del intermed_input, intermed_output
+        self._log_memory(tokens)
+        return generated_tokens_ids, outgoing
     
     def record(self, api, stage_id, req_id, desc):
         data = {

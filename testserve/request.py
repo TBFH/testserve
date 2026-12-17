@@ -181,6 +181,7 @@ class Request:
         self.request_id = request_id
         self.prompt = prompt
         self.prompt_token_ids = prompt_token_ids
+        self.original_input_len = len(prompt_token_ids)
         self.sampling_params = sampling_params
 
         # dynamic states

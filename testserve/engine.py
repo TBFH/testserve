@@ -343,20 +343,25 @@ class LLMEngine:
             node_name = self.device_map[result['node_id']]
             gpu_block = result['num_gpu_blocks']
             available_vram = result['available_vram']
-            model_vram = result['peak_vram']
-            kvcache_vram = available_vram * self.cache_config.gpu_memory_utilization - model_vram
+            model_vram = result['model_vram']
+            kvcache_vram = result['kvcache_vram']
             gpu_blocks.append(gpu_block)
             outlogs += f"{node_name}: \n"
             outlogs += f"\t Block Available: {gpu_block} \n"
-            outlogs += f"\t VRAM Available: {((available_vram) / (1024**3)):.2f} GB \n"
+            outlogs += f"\t VRAM Available: {((available_vram) / (1024**3)):.2f} GiB \n"
             outlogs += f"\t VRAM Utilization Constraint: {self.cache_config.gpu_memory_utilization * 100}% \n"
-            outlogs += f"\t VRAM for Model: {((model_vram) / (1024**3)):.2f} GB \n"
-            outlogs += f"\t VRAM for KVCache: {((kvcache_vram) / (1024**3)):.2f} GB \n"
+            outlogs += f"\t Estimated model size: {((model_vram) / (1024**3)):.2f} GiB \n"
+            outlogs += f"\t Free after load: {result['free_after_load'] / 2**30:.2f} GiB \n"
+            outlogs += f"\t Runtime reserve: {result['reserve'] / 2**30:.2f} GiB \n"
+            outlogs += f"\t KV cache budget: {((kvcache_vram) / (1024**3)):.2f} GiB \n"
         print(outlogs)
         self.logs += outlogs[:-1]
         print("gpu_blocks: ", gpu_blocks)
         # gpu_blocks[-1] = int(gpu_blocks[-1] * 0.3)
         num_gpu_blocks = min(gpu_blocks)
+        if num_gpu_blocks < 1:
+            raise RuntimeError("No KV blocks fit after loading weights and reserving runtime memory. "
+                               "Check the per-worker memory report and layer distribution.")
         self.min_gpu_blocks = num_gpu_blocks
         num_cpu_blocks = 1
         # num_gpu_blocks, num_cpu_blocks = (3000, 1)

@@ -504,7 +504,8 @@ class AsyncLLM:
             use_dummy_weights=use_dummy_weights,
         )
         if not pipeline_distribution:
-            pipeline_distribution = [int(self.model_config.hf_config.num_hidden_layers // len(deployments))] * len(deployments)
+            layers, extra = divmod(self.model_config.hf_config.num_hidden_layers, len(deployments))
+            pipeline_distribution = [layers + int(i < extra) for i in range(len(deployments))]
         self.parallel_config = ParallelConfig(
             pipeline_parallel_size=pipeline_parallel_size,
             tensor_parallel_size=tensor_parallel_size,
@@ -539,9 +540,7 @@ class AsyncLLM:
         self.enable_records = enable_records
         self.pre_benchmark_mode = pre_benchmark_mode
         # request_id => event
-        self.request_events = {}
-        # request_id => step_output
-        self.step_outputs = {}
+        self.output_queues = {}
         self.is_engine_running = False
         self.kicking_request_id: Optional[str] = None
         self.timeout_interval = 1  # seconds
@@ -584,9 +583,8 @@ class AsyncLLM:
         for step_output in step_outputs:
             request_id = step_output.request_id
             # The request may get aborted
-            if request_id in self.request_events:
-                self.request_events[request_id].set()
-                self.step_outputs[request_id] = step_output
+            if request_id in self.output_queues:
+                self.output_queues[request_id].put_nowait(step_output)
 
     async def generate(
         self,
@@ -617,8 +615,8 @@ class AsyncLLM:
 
         arrival_time = time.time()
         # Create an event to notify us when there is new output from the LLMEngine.
-        request_event = asyncio.Event()
-        self.request_events[request_id] = request_event
+        outputs = asyncio.Queue()
+        self.output_queues[request_id] = outputs
 
         # Add the request to the LLMEngine.
         self.llm_engine.add_request(
@@ -627,12 +625,12 @@ class AsyncLLM:
 
         # Keep kicking the engine to process the requests.
         while True:
-            if request_id not in self.request_events:
+            if request_id not in self.output_queues:
                 # The request has been aborted.
                 return
 
             # Kick the engine if the engine is not running.
-            if not self.is_engine_running:
+            if outputs.empty() and not self.is_engine_running:
                 try:
                     for _ in range(self.parallel_config.pipeline_parallel_size):
                         await self.engine_step(request_id)
@@ -640,29 +638,17 @@ class AsyncLLM:
                     await self.abort(request_id)
                     raise e
 
-            # Wait for new output. The group_event will be set in engine_step
-            # when there is new output available for the request.
-            # Added a timeout to prevent deadlock.
             try:
-                await asyncio.wait_for(
-                    request_event.wait(), timeout=self.timeout_interval
-                )
+                step_output = await asyncio.wait_for(outputs.get(), timeout=self.timeout_interval)
             except asyncio.TimeoutError:
-                # logger.info("timeout")
                 continue
-            # Reset the event to wait for the next output.
-            request_event.clear()
-
-            # Decode and return new outputs.
-            step_output = self.step_outputs[request_id]
             yield step_output
 
             # Once finished, release the resources of the request.
             if step_output.is_finished:
                 logger.info(f"Finished request {request_id}.")
 
-                del self.step_outputs[request_id]
-                del self.request_events[request_id]
+                del self.output_queues[request_id]
                 # Kick the engine if the engine is not running. This is to
                 # prevent that there are still requests in engine's waiting
                 # queue to be executed.
@@ -679,7 +665,7 @@ class AsyncLLM:
         Args:
             request_id: The unique id of the request.
         """
-        if request_id not in self.request_events:
+        if request_id not in self.output_queues:
             # The request has already finished or been aborted.
             return
 
@@ -687,10 +673,7 @@ class AsyncLLM:
 
         self.llm_engine.abort_request(request_id)
 
-        if request_id in self.request_events:
-            del self.request_events[request_id]
-        if request_id in self.step_outputs:
-            del self.step_outputs[request_id]
+        del self.output_queues[request_id]
 
         # To prevent deadlock when a request is aborted while the engine is
         # running.
